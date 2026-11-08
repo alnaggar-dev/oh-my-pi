@@ -829,10 +829,21 @@ export class CommandController {
 
 	async handleAdvisorStatusCommand(): Promise<void> {
 		const stats = this.ctx.session.getAdvisorStats();
+		const reviews = stats.answerReviews;
+		let reviewInfo = "";
+		if (reviews) {
+			reviewInfo = `\n${bold("Held answers this conversation")}\n`;
+			reviewInfo += `Rewrite requests: ${reviews.rewrites} of ${reviews.held} held answers (${reviews.completed} completed)\n`;
+			reviewInfo += `Average wait after draft: ${formatDuration(reviews.waitMs / reviews.held)}\n`;
+			if (reviews.rated) reviewInfo += `Improved: ${reviews.improved} of ${reviews.rated} rated rewrites\n`;
+			if (reviews.canRate) {
+				reviewInfo += "Rate the latest rewrite: /advisor rate yes or /advisor rate no\n";
+			}
+		}
 		if (!stats.configured) {
 			this.showCommandReport({
 				title: "Advisor Status",
-				body: () => reportTextView("Advisor is disabled."),
+				body: () => reportTextView(`Advisor is disabled.\n${reviewInfo}`.trim()),
 			});
 			return;
 		}
@@ -903,7 +914,7 @@ export class CommandController {
 			}
 			this.showCommandReport({
 				title: `Advisor Status (${stats.advisors.length} advisors)`,
-				body: () => reportTextView(info.trim()),
+				body: () => reportTextView((info + reviewInfo).trim()),
 			});
 			return;
 		}
@@ -953,7 +964,7 @@ export class CommandController {
 		if (stats.cost > 0) info += `${currentTheme().fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
 		this.showCommandReport({
 			title: "Advisor Status",
-			body: () => reportTextView(info.trim()),
+			body: () => reportTextView((info + reviewInfo).trim()),
 		});
 	}
 

@@ -165,6 +165,8 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			on: inlineChoice("Enable the advisor"),
 			off: inlineChoice("Disable the advisor"),
 			status: inlineChoice("Show advisor status"),
+			show: inlineChoice("Show the held draft now and continue the review"),
+			rate: ["Did the last rewrite materially improve the answer?", "yes|no"],
 			dump: inlineChoice("Copy the advisor's transcript to clipboard", "[raw]"),
 			configure: inlineChoice("Open the advisor configuration editor (TUI)"),
 		}),
@@ -196,10 +198,25 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			if (ADVISOR_TOGGLES.includes(verb)) {
 				ctx.showStatus(await toggleAdvisor(verb, ctx.session, text => ctx.showWarning(text)));
 				ctx.statusLine.refresh();
+			} else if (verb === "show" && !rest) {
+				if (!ctx.session.showAdvisorDraft()) ctx.showStatus("No draft is waiting for review.");
+			} else if (verb === "rate") {
+				const rating = rest.toLowerCase();
+				if (rating !== "yes" && rating !== "no") {
+					ctx.showStatus(
+						"Did the rewrite materially improve the answer? Use /advisor rate yes or /advisor rate no.",
+					);
+				} else {
+					ctx.showStatus(
+						ctx.session.rateAdvisorRewrite(rating === "yes")
+							? "Rewrite rating recorded for this conversation."
+							: "No unrated rewrite is available.",
+					);
+				}
 			} else if (verb === "status") await ctx.handleAdvisorStatusCommand();
 			else if (verb === "dump") await ctx.handleAdvisorDumpCommand(rest.toLowerCase() === "raw");
 			else if (verb === "configure") ctx.showAdvisorConfigure();
-			else ctx.showStatus(ADVISOR_USAGE);
+			else ctx.showStatus(`${ADVISOR_USAGE} or /advisor show or /advisor rate yes|no`);
 		}),
 	},
 	{

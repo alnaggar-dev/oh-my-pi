@@ -103,7 +103,9 @@ Slash commands:
 | `/advisor`           | Toggle the advisor subsystem for this session (session-scoped override; does not change persisted `advisor.enabled`).                 |
 | `/advisor on`        | Enable the configured/default advisor runtimes for this session. Session-scoped; not persisted to config.                             |
 | `/advisor off`       | Disable the advisor subsystem for this session and stop its runtimes. Session-scoped; not persisted to config.                        |
-| `/advisor status`    | Show each advisor's runtime state, model, context usage, token usage, and cost.                                                       |
+| `/advisor status`    | Show each advisor's state, model, usage, and cost. In the interactive terminal, also show held answers, rewrites, wait time, and ratings. |
+| `/advisor show`      | Show a finished draft now without stopping its review (interactive terminal only). |
+| `/advisor rate yes` or `/advisor rate no` | Say whether the latest rewrite materially improved the answer (interactive terminal only). |
 | `/advisor dump`      | In the TUI, copy the compact transcript (all active advisors when a roster is present) to the clipboard; other hosts return the text. |
 | `/advisor dump raw`  | Copy/return the full dump, including system prompt, tools, thinking, and calls.                                                       |
 | `/advisor configure` | Open the interactive TUI editor for project- or user-level `WATCHDOG.yml`. Non-TUI command hosts report that the editor is TUI-only.  |
@@ -241,6 +243,16 @@ advisors:
      reviewMode: agent-end
      syncBacklog: strict
 ```
+
+**Hold the final answer.** Set `advisor.holdFinalAnswer` to `true` to hide the draft in the interactive terminal while advisors review it. The default is `false`. RPC, ACP, print, SDK, subagents, and collab guests still see the original response as it streams.
+
+At least one scheduled advisor must have `syncBacklog` other than `off`. Numeric policies wait for all queued reviews, including the draft's review, for up to 30 seconds. `strict` has no cap on the review itself. The separate `advisor.holdFinalAnswerTimeout` shows the draft after 30 seconds by default. Set it to `0` to disable only that timer. Use `/advisor show` to see the draft sooner. In either case, review continues and later findings arrive separately.
+
+The setting applies when the response starts. Plan mode, a user stop, advisor-started continuations, and skipped reviews do not hold an answer. Only complete text answers qualify. Tool calls, errors, aborts, and partial replies remain visible.
+
+The `advisor_answer_review` event reports `reviewing` when a wait starts, then `released` or `revised`. If there is no wait, the first event is absent. A note at or above `advisor.continueSeverity` requests one complete rewrite while the draft is hidden, even during the `advisor.immuneTurns` cooldown. The original collapses to one expandable line. The rewrite streams normally. Only advisors whose pending reviews it cancelled review it again, and their notes arrive separately. If no complete replacement arrives, the terminal restores the draft. Otherwise, when no rewrite is requested, the original appears unchanged.
+
+**Evaluate the hold.** `/advisor status` counts settled drafts, rewrite requests, and completed replacements. The average wait runs from a finished draft to its release, completion of the replacement, or restoration after a failed rewrite. This includes rewrite time but excludes writing the original. Rate the latest completed rewrite once before the next hold with `/advisor rate yes` or `/advisor rate no`. Only rated rewrites count toward the improvement result. These counts stay in memory for the current conversation and reset when you change conversations or restart.
 
 Advisor failures do not permanently stall the primary. The host first attempts its credential/fallback recovery. Retriable failures are attempted up to three times before that backlog is dropped; three dropped-backlog cycles halt the runtime until an explicit reset, and a permanent request rejection can halt it after one cycle.
 

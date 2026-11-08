@@ -222,6 +222,8 @@ function makeSession(
 			bodyRevision: 0,
 			getConversationTip: () => undefined,
 		},
+		isAdvisorAnswerHoldActive: () => false,
+		getAdvisorAnswerHold: () => undefined,
 	};
 
 	return {

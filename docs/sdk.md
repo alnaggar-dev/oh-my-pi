@@ -235,6 +235,7 @@ const unsubscribe = session.subscribe(event => {
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`
 - `advisor_catchup_start` / `advisor_catchup_end` (the run is parked at a turn boundary until the named `advisors` catch up on review)
+- `advisor_answer_review` (`state`: optional `reviewing`, then `released` or `revised`; `revised` means the review sent the answer back for a rewrite; `reviewing` is absent when no waiting review runs, e.g. for a non-terminal text-only turn; `released` can also come from `advisor.holdFinalAnswerTimeout` or `/advisor show` while the review goes on; emitted only by a session created with `tuiTranscript: true` while `advisor.holdFinalAnswer` applies)
 
 `agent_end` includes `messages` and optional telemetry fields. It fires exactly
 once per run, when the run is over: nothing is streaming, no continuation is

@@ -80,6 +80,7 @@ import {
 	AdvisorEmissionGuard,
 } from "../advisor/emission-guard";
 import { AdvisorLoopGuard } from "../advisor/loop-guard";
+import { AdvisorAnswerHold, type AnswerReviewStats } from "../advisor/answer-hold";
 import { AdvisorRequestCap } from "../advisor/request-cap";
 import { advisorTranscriptFilename } from "../advisor/transcript-names";
 import type * as Recorder from "../advisor/transcript-recorder";
@@ -291,6 +292,8 @@ function lastPrimaryUserMessage(messages: readonly AgentMessage[]): AgentMessage
 }
 /** Advisor statistics for the advisor status command. */
 export interface AdvisorStats {
+	/** Interactive final-answer holds in this conversation, when any have settled. */
+	answerReviews?: Readonly<AnswerReviewStats>;
 	configured: boolean;
 	active: boolean;
 	model?: Model;
@@ -531,6 +534,11 @@ export interface SessionAdvisorsOptions {
 		model: Model,
 		signal?: AbortSignal,
 	) => Context | Promise<Context>;
+	/**
+	 * Replies render in omp's interactive TUI transcript, the only presenter that
+	 * hides a draft answer; `advisor.holdFinalAnswer` applies only then.
+	 */
+	tuiTranscript?: boolean;
 }
 
 /** Options accepted when an advisor injects a primary-session message. */
@@ -563,6 +571,12 @@ export interface SessionAdvisorsHost {
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	/**
+	 * Emit `event` to session listeners only after the agent delivered `turn`'s
+	 * `turn_end` (and so its `message_end`); immediately when it already did or
+	 * `turn` is unknown. Never blocks the caller.
+	 */
+	emitAfterTurnEnd(turn: AgentMessage | undefined, event: AgentSessionEvent): void;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
 	extractQueuedAdvisorCards(): CustomMessage[];
@@ -688,6 +702,8 @@ export class SessionAdvisors {
 	 * simultaneous notes never force N separate cards or continuation turns.
 	 */
 	#advisorBoundaryNotes: AdvisorNote[] = [];
+	/** Fork: `advisor.holdFinalAnswer` state and review events. */
+	readonly answerHold: AdvisorAnswerHold;
 	/** Primary-turn count when the staleness header last shipped; `undefined`
 	 *  until the first merged delivery. Gates {@link ADVISOR_BOUNDARY_GUIDANCE}
 	 *  to at most once per {@link ADVISOR_BOUNDARY_GUIDANCE_TURNS} turns. */
@@ -712,7 +728,52 @@ export class SessionAdvisors {
 		this.#advisorConfigDir = options.configDir;
 		this.#advisorStreamFn = options.streamFn;
 		this.#createTransformProviderContext = options.createTransformProviderContext;
+		// Fork: `advisor.holdFinalAnswer`.
+		this.answerHold = new AdvisorAnswerHold({
+			session: host,
+			tuiTranscript: options.tuiTranscript === true,
+			hasWaitingReview: () => this.#hasWaitingReview(),
+			steerPreservesAsCard: () => this.#steerPreservesAsCard(),
+		});
 		if (this.#advisorEnabled) this.#buildAdvisorRuntime();
+	}
+
+	#steerPreservesAsCard(): boolean {
+		return (
+			this.#host.planModeState()?.enabled === true ||
+			(!this.#host.agent.state.isStreaming && this.#host.clientBridge()?.deferAgentInitiatedTurns === true)
+		);
+	}
+
+	#inAdvisorContinuation(messages: readonly AgentMessage[]): boolean {
+		const continuation = this.#advisorContinuation;
+		return continuation !== undefined && lastPrimaryUserMessage(messages) === continuation.userMessage;
+	}
+
+	#defaultReviewInterval(): number {
+		const interval = cfgAdvisorReviewInterval.get(this.#host.settings);
+		return Number.isFinite(interval) && interval >= 1 ? Math.trunc(interval) : 1;
+	}
+
+	#reviewDue(advisor: ActiveAdvisor, eligibleUpdates: number, defaultInterval: number): boolean {
+		return eligibleUpdates % (advisor.reviewInterval ?? defaultInterval) === 0;
+	}
+
+	#syncBacklog(advisor: ActiveAdvisor): AdvisorSyncBacklog {
+		return advisor.syncBacklog ?? cfgAdvisorSyncBacklog.get(this.#host.settings);
+	}
+
+	/** Predict the next terminal boundary without advancing cadence or scheduling a review. */
+	#hasWaitingReview(): boolean {
+		if (!this.#advisorEnabled || this.#advisorAutoResumeSuppressed || this.#preserveAdvisorAdvice) return false;
+		if (this.#inAdvisorContinuation(this.#host.agent.state.messages)) return false;
+		const interval = this.#defaultReviewInterval();
+		return this.#advisors.some(
+			advisor =>
+				!advisor.runtime.disposed &&
+				this.#syncBacklog(advisor) !== "off" &&
+				this.#reviewDue(advisor, advisor.eligibleUpdates + 1, interval),
+		);
 	}
 
 	/** Queues eligible primary updates for each live advisor. */
@@ -720,8 +781,12 @@ export class SessionAdvisors {
 		messages: AgentMessage[],
 		willContinue: boolean | undefined,
 		signal?: AbortSignal,
+		/** Fork (`advisor.holdFinalAnswer`): the boundary's assistant message. */
+		turn?: AgentMessage,
 	): Promise<void> {
 		const terminalBoundary = willContinue !== true;
+		// Fork: `advisor.holdFinalAnswer`.
+		const heldTurn = this.answerHold.openBoundary(turn, terminalBoundary, signal);
 		if (terminalBoundary) this.#terminalUnwindActive = true;
 		// Delivery state follows primary boundaries even when review cadence skips a callback.
 		this.#advisorPrimaryWillContinue = willContinue === true;
@@ -751,15 +816,11 @@ export class SessionAdvisors {
 			// The exception is the terminal boundary owed by an advisor whose review
 			// the continuation cancelled: scheduled whatever the cadence, and as a
 			// stand-in for the cancelled review it does not advance cadence.
-			const continuation = this.#advisorContinuation;
-			const advisorContinuation =
-				continuation !== undefined && lastPrimaryUserMessage(messages) === continuation.userMessage;
+			const advisorContinuation = this.#inAdvisorContinuation(messages);
 			if (!advisorContinuation || !this.#advisorPrimaryWillContinue) this.#advisorContinuation = undefined;
 			// The roster-less default advisor follows the cadence settings live.
 			const defaultReviewMode = cfgAdvisorReviewMode.get(this.#host.settings);
-			const configuredInterval = cfgAdvisorReviewInterval.get(this.#host.settings);
-			const defaultReviewInterval =
-				Number.isFinite(configuredInterval) && configuredInterval >= 1 ? Math.trunc(configuredInterval) : 1;
+			const defaultReviewInterval = this.#defaultReviewInterval();
 			let scheduledAdvisors: ActiveAdvisor[] | undefined;
 			for (const advisor of this.#advisors) {
 				if (advisor.runtime.disposed) continue;
@@ -774,7 +835,7 @@ export class SessionAdvisors {
 				const owed = advisorContinuation && terminalBoundary && advisor.reviewOwed;
 				if (terminalBoundary) advisor.reviewOwed = false;
 				const scheduled =
-					owed || (eligible && advisor.eligibleUpdates % (advisor.reviewInterval ?? defaultReviewInterval) === 0);
+					owed || (eligible && this.#reviewDue(advisor, advisor.eligibleUpdates, defaultReviewInterval));
 				if (scheduled) {
 					scheduledAdvisors ??= [];
 					scheduledAdvisors.push(advisor);
@@ -795,20 +856,23 @@ export class SessionAdvisors {
 			// blocks the boundary (no wall-clock cap; abort, failure, quota,
 			// transition, and disposal still release it) while an asynchronous
 			// turn reviewer never parks the primary.
-			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
 			const waits: Promise<boolean>[] = [];
 			const waitedOn: string[] = [];
 			for (const scheduled of scheduledAdvisors) {
-				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
+				const syncBacklog = this.#syncBacklog(scheduled);
 				if (syncBacklog === "off") continue;
 				const strict = syncBacklog === "strict";
-				const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
+				// Fork: a held answer waits until every queued review is done, its own
+				// included: a numeric threshold could release it before its review
+				// started. A numeric policy keeps its 30-second cap.
+				const threshold = strict || heldTurn ? 1 : Number.parseInt(syncBacklog, 10);
 				if (!scheduled.runtime.parksCatchup(threshold, signal)) continue;
 				// The roster-less default advisor has no name of its own to show.
 				if (scheduled.slug) waitedOn.push(scheduled.name);
 				waits.push(scheduled.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
 			}
 			if (waits.length === 0) return;
+			this.answerHold.startReview(heldTurn);
 			// The primary is parked on its reviewers: surfaces name that wait instead of the last work.
 			this.#catchupAdvisors = waitedOn;
 			await this.#host.emitSessionEvent({ type: "advisor_catchup_start", advisors: waitedOn });
@@ -824,6 +888,8 @@ export class SessionAdvisors {
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card).
 			this.#flushAdvisorBoundaryNotes();
+			// Fork: shows the held answer, or collapses one the flush sent back.
+			this.answerHold.closeBoundary(heldTurn);
 			// The merge window covers only this callback. With advisor.syncBacklog
 			// off the review drain can still emit after it returns; those late notes
 			// deliver individually through #routeAdvice, and `#terminalUnwindActive`
@@ -1160,6 +1226,7 @@ export class SessionAdvisors {
 	 * so none of them inject into the new conversation.
 	 */
 	#resetAdvisorSessionState(preserveCost: boolean): void {
+		this.answerHold.reset();
 		if (!preserveCost) {
 			this.#advisorCosts.clear();
 			this.#advisorSubscriptionSlugs.clear();
@@ -2016,6 +2083,12 @@ export class SessionAdvisors {
 	 * when a note qualifies on its own merits: its severity meets
 	 * `advisor.continueSeverity` (the advisor continuation latch prevents a
 	 * cascade). Otherwise preserves as a single visible card.
+	 *
+	 * A boundary whose final answer `advisor.holdFinalAnswer` kept from the user
+	 * steers under the held-answer guidance (`prompts/advisor/held-answer-guidance.md`,
+	 * never throttled) instead, so the primary
+	 * writes a complete replacement rather than a correction — unless the
+	 * boundary was aborted, which delivers normally and releases the draft.
 	 */
 	#flushAdvisorBoundaryNotes(): void {
 		if (this.#advisorBoundaryNotes.length === 0) return;
@@ -2027,6 +2100,18 @@ export class SessionAdvisors {
 			if (n.turn !== undefined && this.#advisorPrimaryTurnsCompleted > n.turn) {
 				n.turnsAgo = this.#advisorPrimaryTurnsCompleted - n.turn;
 			}
+		}
+		// Fork (`advisor.holdFinalAnswer`): a held answer whose review asks for a
+		// continuation goes back for a complete rewrite. It skips the concern
+		// cooldown, which shields visible work from repeated interruptions: a held
+		// draft was never shown and its rewrite is never held, so the skip happens
+		// once per answer and no reviewed draft becomes a late correction card.
+		if (this.answerHold.canSendBack() && notes.some(n => this.#continuesFinishedRun(n.severity, true))) {
+			const request = this.answerHold.sendBack(
+				formatAdvisorBatchContent(notes, { currentTurn: this.#advisorPrimaryTurnsCompleted }),
+			);
+			this.#deliverAdvisorBatch(notes, request, true, undefined, true);
+			return;
 		}
 		const showGuidance =
 			this.#advisorBoundaryGuidanceLastTurn === undefined ||
@@ -2049,8 +2134,9 @@ export class SessionAdvisors {
 	 * streaming, so "steer" means triggering one latched continuation turn, never
 	 * steering into the completed one; it also keeps user-stop suppression
 	 * independent of the exact unwind state.
+	 * `ignoreCooldown` skips the post-interrupt concern cooldown (held answers).
 	 */
-	#continuesFinishedRun(severity: AdvisorSeverity | undefined): boolean {
+	#continuesFinishedRun(severity: AdvisorSeverity | undefined, ignoreCooldown = false): boolean {
 		const continueSeverity = cfgAdvisorContinueSeverity.get(this.#host.settings);
 		if (!meetsAdvisorSeverity(severity, continueSeverity)) return false;
 		const channel = resolveAdvisorDeliveryChannel({
@@ -2061,7 +2147,7 @@ export class SessionAdvisors {
 			streaming: false,
 			aborting: this.#host.abortInProgress(),
 			terminalAnswerNoQueuedWork: this.#hasTerminalTextAnswerWithoutQueuedWork(),
-			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
+			interruptImmuneTurnActive: !ignoreCooldown && this.#isAdvisorInterruptImmuneTurnActive(),
 		});
 		return channel === "steer";
 	}
@@ -2075,16 +2161,19 @@ export class SessionAdvisors {
 	 * strictly worse than the visible preserved card. Preserve instead:
 	 *  - ACP bridges with `deferAgentInitiatedTurns`: the client cannot show an
 	 *    agent-initiated turn as busy, so idle triggers are refused (#5628 review).
+	 * `revisesHeldAnswer` marks the steered card as the rewrite request for an
+	 * answer `advisor.holdFinalAnswer` held.
 	 */
-	#deliverAdvisorBatch(notes: AdvisorNote[], content: string, steer: boolean, producer?: ActiveAdvisor): void {
-		const details = { notes } satisfies AdvisorMessageDetails;
+	#deliverAdvisorBatch(
+		notes: AdvisorNote[],
+		content: string,
+		steer: boolean,
+		producer?: ActiveAdvisor,
+		revisesHeldAnswer = false,
+	): void {
+		const details: AdvisorMessageDetails = revisesHeldAnswer ? { notes, revisedHeldAnswer: true } : { notes };
 		if (steer) {
-			// Plan mode preserves would-be-steering advice as a visible card:
-			// only user-driven turns converge on ask/resolve.
-			const planModePreservesAdvice = this.#host.planModeState()?.enabled === true;
-			const cannotAutoTrigger =
-				!this.#host.agent.state.isStreaming && this.#host.clientBridge()?.deferAgentInitiatedTurns === true;
-			if (!planModePreservesAdvice && !cannotAutoTrigger) {
+			if (!this.#steerPreservesAsCard()) {
 				// Arm the post-interrupt immune window only now that a turn is actually
 				// being steered/triggered. A merely preserved card never interrupts, so
 				// arming earlier would downgrade the next `advisor.immuneTurns` worth of
@@ -3098,9 +3187,8 @@ export class SessionAdvisors {
 	 */
 	async waitForAdvisorCatchup(timeoutMs: number, options?: AdvisorCatchupOptions): Promise<boolean> {
 		let deadline = Date.now() + timeoutMs;
-		const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
 		const strict = this.#advisors.map(
-			advisor => options?.strictWithoutDeadline === true && (advisor.syncBacklog ?? globalSyncBacklog) === "strict",
+			advisor => options?.strictWithoutDeadline === true && this.#syncBacklog(advisor) === "strict",
 		);
 		const results = await Promise.all(
 			this.#advisors.map((advisor, index) =>
