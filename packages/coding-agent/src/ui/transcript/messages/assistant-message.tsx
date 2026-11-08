@@ -81,6 +81,21 @@ export interface ToolResultMedia {
 	readonly mediaPath?: string;
 }
 
+/**
+ * The one line a held final answer collapses to once an advisor review sent
+ * it back for a rewrite. True whether or not the rewrite finishes: a draft
+ * whose rewrite ends without an answer is shown again in full.
+ */
+export const REVISED_HELD_ANSWER_LABEL = "Draft answer hidden: advisor review asked for a rewrite";
+
+/**
+ * Display state of an `advisor.holdFinalAnswer` review: `held` hides the
+ * answer text while thinking stays visible, `revised` collapses the reply to
+ * {@link REVISED_HELD_ANSWER_LABEL} (the draft shows muted below it while
+ * the error expansion is on), `none` draws it as an answer never held.
+ */
+export type AnswerReviewState = "none" | "held" | "revised";
+
 /** What an assistant block shows. Every field may be a signal the host moves. */
 export interface AssistantMessageModel {
 	/** The reply as last updated (undefined while nothing arrived). */
@@ -150,6 +165,8 @@ export interface AssistantMessageModel {
 	readonly contentOffset?: number;
 	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
+	/** `advisor.holdFinalAnswer` display state (default `none`). */
+	readonly answerReview?: Reactive<AnswerReviewState>;
 }
 
 /** Renderers that threw once: reported once, then their input is drawn. */
@@ -225,7 +242,9 @@ type Part =
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
-	| { kind: "error"; error: ErrorPart };
+	| { kind: "error"; error: ErrorPart }
+	/** A held answer sent back for a rewrite: its label, and its draft while expanded. */
+	| { kind: "revised"; draft: string | undefined };
 
 /** The turn-ending error part. */
 type ErrorPart =
@@ -374,6 +393,15 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const { answer, displayed } = current;
 		const obfuscator = model.obfuscator?.();
 		const wireRefs = model.wireRefs?.();
+		const review = read(model.answerReview) ?? "none";
+		if (review === "revised") {
+			const draft = flag(model.errorExpanded, false)
+				? answerText(answer, obfuscator, flag(model.transient, false), wireRefs)
+				: "";
+			out.set("revised", { kind: "revised", draft: draft || undefined });
+			return out;
+		}
+		const held = review === "held";
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
@@ -416,6 +444,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			const streaming = live && i === tailIndex;
 			if (content.type === "thinking") thinkingIndex++;
 			if (content.type === "text" && canonicalizeMessage(content.text)) {
+				// A held answer's text stays hidden until its review ends.
+				if (held) continue;
 				const rendered =
 					textRenderers.length > 0
 						? renderAssistantText(
@@ -568,7 +598,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		if (read(model.toolResultMedia)?.size) untrack(revise);
 	});
 
-	const answered = (): boolean => reply()?.answer.content.some(hasVisibleText) ?? false;
+	const review = (): AnswerReviewState => read(model.answerReview) ?? "none";
+	const answered = (): boolean => review() === "none" && (reply()?.answer.content.some(hasVisibleText) ?? false);
 	const rewound = (): boolean => flag(model.rewound, false);
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
@@ -604,7 +635,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						}
 					: undefined;
 			}}
-			term={() => ({ thinkingDots: thinkingDots() })}
+			term={() => ({ thinkingDots: thinkingDots(), held: review() === "held" || undefined })}
 			onAction={(act, event) => {
 				if (act === "fleet.thread") {
 					// A mention chip in the prose: open that item.
@@ -613,15 +644,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
 				} else if (act === "copy-answer") {
-					const obfuscator = model.obfuscator?.();
-					const wireRefs = model.wireRefs?.();
-					const streaming = flag(model.transient, false);
-					const blocks = reply()?.answer.content.flatMap(block =>
-						block.type === "text" && hasVisibleText(block)
-							? [providerDisplayText(block.text.trim(), obfuscator, streaming, wireRefs)]
-							: [],
-					);
-					if (blocks?.length) model.onAction?.(act, blocks.join("\n\n"));
+					const answer = reply()?.answer;
+					const text = answer
+						? answerText(answer, model.obfuscator?.(), flag(model.transient, false), model.wireRefs?.())
+						: "";
+					if (text) model.onAction?.(act, text);
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
@@ -687,6 +714,22 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 
 function sameSlots(a: readonly string[], b: readonly string[]): boolean {
 	return a.length === b.length && a.every((slot, i) => slot === b[i]);
+}
+
+/** The answer's text blocks as shown (secrets masked), trimmed and a blank line apart. */
+function answerText(
+	message: AssistantMessage,
+	obfuscator: SecretObfuscator | undefined,
+	streaming: boolean,
+	wireRefs: WireReferenceResolver | undefined,
+): string {
+	return message.content
+		.flatMap(block =>
+			block.type === "text" && hasVisibleText(block)
+				? [providerDisplayText(block.text.trim(), obfuscator, streaming, wireRefs)]
+				: [],
+		)
+		.join("\n\n");
 }
 
 function errorPart(message: AssistantMessage, model: AssistantMessageModel): ErrorPart | undefined {
@@ -926,6 +969,23 @@ function ReplyPart(props: {
 		);
 	}
 	if (kind === "error") return <ErrorPartNode part={props.part} />;
+	if (kind === "revised") {
+		const draft = (): string | undefined => {
+			const part = props.part();
+			return part?.kind === "revised" ? part.draft : undefined;
+		};
+		return (
+			<col key={slot} role="omp.assistant.revised">
+				<text
+					key="label"
+					role="omp.assistant.revised.label"
+					spans={[{ t: REVISED_HELD_ANSWER_LABEL, s: "muted" }]}
+					wrap="none"
+				/>
+				{() => draft() !== undefined && <md key="draft" text={() => draft() ?? ""} tone="muted" />}
+			</col>
+		);
+	}
 	return undefined;
 }
 
