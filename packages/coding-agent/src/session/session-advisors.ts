@@ -80,6 +80,7 @@ import {
 	AdvisorEmissionGuard,
 } from "../advisor/emission-guard";
 import { AdvisorLoopGuard } from "../advisor/loop-guard";
+import { AdvisorRequestCap } from "../advisor/request-cap";
 import { advisorTranscriptFilename } from "../advisor/transcript-names";
 import type * as Recorder from "../advisor/transcript-recorder";
 import { evictStaleToolResults } from "../advisor/tool-result-eviction";
@@ -1634,9 +1635,21 @@ export class SessionAdvisors {
 					advisorAgent.abort(reason);
 				},
 			});
+			// Fork: per-review request cap (advisor.maxRequestsPerUpdate).
+			const advisorRequestCap = new AdvisorRequestCap({
+				settings: this.#host.settings,
+				name: advisorName,
+				liveMessages: () => advisorAgent.state.messages,
+				appendMessage: message => advisorAgent.appendMessage(message),
+				abort: reason => {
+					advisorReviewStopped = true;
+					advisorAgent.abort(reason);
+				},
+			});
 			advisorAgent.setOnTurnEnd(async (messages, signal, context) => {
 				if (signal?.aborted) return;
 				advisorLoopGuard.recordTurn(messages, context);
+				if (!advisorReviewStopped) advisorRequestCap.recordTurn(messages, context);
 				if (!signal || !context?.willContinue || advisorReviewStopped) return;
 				// Drain-time maintenance cannot bound one long review: its reads keep
 				// growing the context, so check again before every continuing call.
@@ -1662,6 +1675,7 @@ export class SessionAdvisors {
 				prompt: async input => {
 					let quarantined: string | undefined;
 					advisorLoopGuard.reset();
+					advisorRequestCap.reset();
 					advisorReviewStopped = false;
 					advisorReviewStart = advisorAgent.state.messages.length;
 					advisorReviewCompacted = false;
@@ -1695,6 +1709,7 @@ export class SessionAdvisors {
 				reviewStart: () => advisorReviewStart,
 				reset: () => {
 					advisorLoopGuard.reset();
+					advisorRequestCap.reset();
 					advisorReviewStopped = false;
 					advisorAgent.reset();
 					appendOnlyContext.log.clear();
